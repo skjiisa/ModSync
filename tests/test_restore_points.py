@@ -125,6 +125,35 @@ class CaptureTests(Base):
         self.assertEqual([p.id for p in rp.points(self.inst)], [newest.id])
         self.assertEqual(rp.usage(self.inst).points, 1)
 
+    def test_a_profile_changed_while_copied_is_taken_again_or_not_at_all(self):
+        real = rp.shutil.copy2
+        edits = iter(["+Alpha\n+Gamma\n"])
+
+        def copy_then_edit(src, dst):  # MO2 saves both lists while the first is copied
+            real(src, dst)
+            text = next(edits, None)
+            if text is not None:
+                self.write("profiles/Default/modlist.txt", text)
+                self.write("profiles/Default/plugins.txt", "*Alpha.esp\n*Gamma.esp\n")
+
+        with patch.object(rp.shutil, "copy2", copy_then_edit):
+            point = rp.capture(self.inst)
+        files = point.files["Default"]
+        self.assertEqual(files["modlist.txt"].read_text(), "+Alpha\n+Gamma\n")
+        self.assertEqual(files["plugins.txt"].read_text(), "*Alpha.esp\n*Gamma.esp\n")
+        n = 0
+
+        def always(src, dst):
+            nonlocal n
+            real(src, dst)
+            n += 1
+            self.write("profiles/Default/modlist.txt", f"+Alpha\n# {n}\n")
+
+        with patch.object(rp.shutil, "copy2", always), self.assertRaisesRegex(rp.CaptureError, "kept changing"):
+            rp.capture(self.inst, force=True)
+        self.assertEqual([p.id for p in rp.points(self.inst)], [point.id])
+        self.assertFalse(list(rp.store_dir(self.inst).glob(".new-*")))
+
     def test_a_restore_under_way_keeps_its_points(self):
         old = rp.capture(self.inst)
         rp.begin(self.inst, old, "Default", before=old.id)
@@ -184,7 +213,7 @@ class RestoreTests(Base):
         self.write("profiles/Default/modlist.txt", "+Alpha\n")
         self.write("profiles/Default/plugins.txt", "*Alpha.esp\n")
         before = rp.capture(self.inst, "restore")
-        rp.begin(self.inst, point, "Default", before=before.id)
+        rp.begin(self.inst, point, "Default", before=before.id, phase="apply")
         self.write("profiles/Default/modlist.txt", "+Alpha\n+Beta\n")  # cut short after the first file
         journal = rp.pending(self.inst)
         self.assertEqual(rp.finish(self.inst, journal), "finished")
@@ -198,9 +227,29 @@ class RestoreTests(Base):
         self.assertIsNone(rp.pending(self.inst))
         # The point it came from has gone since: back to how it was.
         gone = rp.Point("20000101-000000", "point", self.tmp / "gone", None)
-        rp.begin(self.inst, gone, "Default", before=before.id)
+        rp.begin(self.inst, gone, "Default", before=before.id, phase="apply")
         self.assertEqual(rp.finish(self.inst, rp.pending(self.inst)), "undone")
         self.assertEqual(self.read("profiles/Default/modlist.txt"), "+Alpha\n")
+
+    def test_a_restore_that_can_be_neither_finished_nor_undone_stays_to_repair(self):
+        before = rp.capture(self.inst)
+        gone = rp.Point("20000101-000000", "point", self.tmp / "gone", None)
+        rp.begin(self.inst, gone, "Default", before=before.id, phase="apply")
+        before.files["Default"]["plugins.txt"].unlink()
+        self.assertEqual(rp.finish(self.inst, rp.pending(self.inst)), "left")
+        journal = rp.pending(self.inst)
+        self.assertEqual(journal["phase"], "apply")
+        self.assertTrue(journal["stuck"])
+        self.assertTrue(rp.writing(journal))
+
+    def test_a_restore_cut_short_before_writing_leaves_the_profile_alone(self):
+        point = rp.capture(self.inst)
+        self.write("profiles/Default/modlist.txt", "+Alpha\n")
+        rp.begin(self.inst, point, "Default", before=point.id)
+        self.assertFalse(rp.writing(rp.pending(self.inst)))
+        self.assertEqual(rp.finish(self.inst, rp.pending(self.inst)), "not started")
+        self.assertEqual(self.read("profiles/Default/modlist.txt"), "+Alpha\n")
+        self.assertEqual(rp.pending(self.inst)["phase"], "done")
 
     def test_a_point_without_a_profile_removes_it(self):
         before = rp.capture(self.inst)
@@ -340,7 +389,7 @@ class ServiceTests(Base):
         point = rp.capture(self.inst)
         self.write("profiles/Default/modlist.txt", "+Alpha\n")
         before = rp.capture(self.inst, "restore")
-        rp.begin(self.inst, point, "Default", before=before.id)
+        rp.begin(self.inst, point, "Default", before=before.id, phase="apply")
         rp.note(self.inst, resume="modsync-1")
         self.manager.fake.folders["modsync-1"]["paused"] = True  # then the power went
         self.assertEqual(self.svc.finish_interrupted_restore(), "finished")
@@ -351,7 +400,7 @@ class ServiceTests(Base):
     def test_a_restore_cut_short_waits_for_mo2_to_close(self):
         point = rp.capture(self.inst)
         self.write("profiles/Default/modlist.txt", "+Alpha\n")
-        rp.begin(self.inst, point, "Default", before=point.id)
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
         with patch.object(usvfs, "in_use", return_value=True):
             self.assertEqual(self.svc.finish_interrupted_restore(), "")
         self.assertEqual(self.read("profiles/Default/modlist.txt"), "+Alpha\n")
@@ -359,7 +408,7 @@ class ServiceTests(Base):
 
     def test_until_syncthing_runs_the_journal_waits_to_resume_it(self):
         point = rp.capture(self.inst)
-        rp.begin(self.inst, point, "Default", before=point.id)
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
         rp.note(self.inst, resume="modsync-1")
         self.manager.running = False
         self.svc.finish_interrupted_restore()
@@ -373,7 +422,7 @@ class ServiceTests(Base):
     def test_one_restore_at_a_time_and_finishing_waits_for_it(self):
         point = rp.capture(self.inst)
         self.write("profiles/Default/modlist.txt", "+Alpha\n")
-        rp.begin(self.inst, point, "Default", before=point.id)
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
         with rp.transaction(self.inst) as mine:  # another process's restore, under way
             self.assertTrue(mine)
             self.assertEqual(self.svc.finish_interrupted_restore(), "")
@@ -466,6 +515,89 @@ class ServiceTests(Base):
         self.svc.restore_profile(outcome.before, "Default")
         self.assertFalse((self.inst / "profiles" / "Default").exists())
 
+    def test_a_restore_cut_short_is_finished_only_with_sync_paused(self):
+        point = rp.capture(self.inst)
+        self.write("profiles/Default/modlist.txt", "+Alpha\n")
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
+        # Resumed by hand in Syncthing since, say: finishing pauses it first.
+        seen = []
+        real = rp._apply
+
+        def watched(instance, pt, profile):
+            seen.append(self.manager.fake.folders["modsync-1"]["paused"])
+            return real(instance, pt, profile)
+
+        with patch.object(rp, "_apply", watched):
+            self.assertEqual(self.svc.finish_interrupted_restore(), "finished")
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.manager.fake.history, [("modsync-1", True), ("modsync-1", False)])
+        self.assertIsNone(rp.pending(self.inst))
+        # ...and when Syncthing won't pause it, nothing is written yet.
+        self.write("profiles/Default/modlist.txt", "+Alpha\n")
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
+        with patch.object(self.manager.fake, "put_folder", side_effect=OSError("refused")):
+            self.assertEqual(self.svc.finish_interrupted_restore(), "")
+        self.assertEqual(self.read("profiles/Default/modlist.txt"), "+Alpha\n")
+        self.assertEqual(rp.pending(self.inst)["phase"], "apply")
+
+    def test_a_restore_cut_short_before_its_pause_writes_nothing(self):
+        point = rp.capture(self.inst)
+        self.write("profiles/Default/modlist.txt", "+Alpha\n")
+        rp.begin(self.inst, point, "Default", before=point.id)
+        self.assertEqual(self.svc.finish_interrupted_restore(), "not started")
+        self.assertEqual(self.read("profiles/Default/modlist.txt"), "+Alpha\n")
+        self.assertEqual(self.manager.fake.history, [])
+        self.assertIsNone(rp.pending(self.inst))
+
+    def test_resuming_while_a_restore_writes_waits_for_it(self):
+        point = rp.capture(self.inst)
+        self.write("profiles/Default/modlist.txt", "+Alpha\n")
+        State.update(sync_paused=True)
+        self.manager.fake.folders["modsync-1"]["paused"] = True
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
+        with patch.object(self.svc, "ensure_running"):
+            self.svc.pause_sync(False)
+        self.assertTrue(self.manager.fake.folders["modsync-1"]["paused"])
+        self.assertFalse(State.load().sync_paused)
+        self.assertEqual(self.svc.finish_interrupted_restore(), "finished")
+        self.assertFalse(self.manager.fake.folders["modsync-1"]["paused"])  # once the profile is whole
+
+    def test_a_restore_that_cant_be_put_back_keeps_sync_paused_until_repaired(self):
+        self.profile("Survival", modlist="+Gamma\n", plugins="*Gamma.esp\n")
+        self.write("profiles/Default/modlist.txt", "+Gamma\n")
+        other = rp.capture(self.inst)
+        self.write("profiles/Default/modlist.txt", "+Alpha\n+Beta\n")
+        point = rp.capture(self.inst)
+        self.write("profiles/Default/modlist.txt", "+Alpha\n")
+
+        def half(instance, pt, profile):  # the first file, then the disk is full
+            (instance / "profiles" / profile / "modlist.txt").write_text("+half\n")
+            raise OSError("No space left on device")
+
+        with patch.object(rp, "_apply", half):
+            with self.assertRaisesRegex(RuntimeError, "Sync stays paused"):
+                self.svc.restore_profile(point.id, "Default")
+            self.assertTrue(self.manager.fake.folders["modsync-1"]["paused"])
+            self.assertEqual(self.svc.restore_stuck(), "Default")
+            self.assertEqual(self.svc.finish_interrupted_restore(), "left")  # the background service, later
+            self.assertTrue(self.manager.fake.folders["modsync-1"]["paused"])
+            with self.assertRaisesRegex(RuntimeError, "Profile Default is half restored"):
+                self.svc.restore_profile(point.id, "Survival")
+        with patch.object(self.svc, "ensure_running"), self.assertRaisesRegex(RuntimeError, "half restored"):
+            self.svc.pause_sync(False)
+        self.assertTrue(self.manager.fake.folders["modsync-1"]["paused"])
+        # Both its points gone too: restoring the profile from another repairs it, then sync resumes.
+        journal = rp.pending(self.inst)
+        for point_id in (journal["point"], journal["before"]):
+            rp.shutil.rmtree(rp.find(self.inst, point_id).path)
+        self.assertEqual(self.svc.finish_interrupted_restore(), "left")
+        self.assertEqual(self.read("profiles/Default/modlist.txt"), "+half\n")
+        self.svc.restore_profile(other.id, "Default")
+        self.assertEqual(self.read("profiles/Default/modlist.txt"), "+Gamma\n")
+        self.assertFalse(self.manager.fake.folders["modsync-1"]["paused"])
+        self.assertIsNone(rp.pending(self.inst))
+        self.assertEqual(self.svc.restore_stuck(), "")
+
     def test_points_are_taken_before_playing_and_before_a_profile_conflict(self):
         from modsync.sync import conflicts
 
@@ -531,6 +663,17 @@ class CliTests(Base):
         code, out = self.run_cli("show", "nope")
         self.assertEqual(code, 1)
         self.assertEqual(self.run_cli("apply", point.id)[0], 2)
+
+    def test_a_half_restored_profile_is_named_until_repaired(self):
+        point = rp.capture(self.inst)
+        gone = rp.Point("20000101-000000", "point", self.tmp / "gone", None)
+        rp.begin(self.inst, gone, "Default", before="20000101-000001", phase="apply")
+        code, out = self.run_cli()
+        self.assertIn("profile Default may be half restored and sync stays paused", out)
+        code, out = self.run_cli("apply", point.id, "Default")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(rp.pending(self.inst))
+        self.assertNotIn("half restored", self.run_cli()[1])
 
     def test_meta_from_a_newer_modsync_is_left_alone(self):
         point = rp.capture(self.inst)

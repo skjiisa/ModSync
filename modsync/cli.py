@@ -517,8 +517,11 @@ def _restore_list() -> int:
     if service is None:
         return 1
     done = service.finish_interrupted_restore()
-    if done:
-        print(f"A restore was cut short earlier: {done}.\n")
+    stuck = service.restore_stuck()
+    if stuck:
+        print(f"{rp.cut_short_words('left', stuck)}\n")
+    elif done:
+        print(f"{rp.cut_short_words(done)}\n")
     found = service.restore_points()
     usage = service.restore_usage()
     saved = [p for p in found if p.kind == "point"]
@@ -580,7 +583,8 @@ def _restore_apply(point_id: str, profile: str) -> int:
     try:
         outcome = service.restore_profile(point_id, profile)
     except (RuntimeError, OSError) as exc:
-        print(f"Nothing was restored: {exc}")
+        # With a profile half restored, the reason says what is and isn't.
+        print(exc if service.restore_stuck() else f"Nothing was restored: {exc}")
         return 1
     for line in rp.preview_lines(outcome.preview):
         print(line)

@@ -184,7 +184,7 @@ class ServerTests(unittest.TestCase):
         svc, server, lines, _ = self.make(State(instance_path="/mo2"))
         svc.interrupted = "finished"
         server.tick()
-        self.assertIn("  A restore was cut short: finished.", lines)
+        self.assertIn("  A restore cut short earlier has been finished.", lines)
 
     def test_it_waits_long_unless_something_waits_on_steam_or_a_copy(self):
         from modsync import serve

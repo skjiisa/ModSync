@@ -29,7 +29,7 @@ import threading
 import time
 from typing import Callable
 
-from modsync import gameversion, launchhook, playing
+from modsync import gameversion, launchhook, playing, restore_points
 from modsync.games import SKYRIM_SE
 from modsync.state import NewerStateError
 
@@ -221,7 +221,7 @@ class Server:
                 return
             done = self.service.finish_interrupted_restore()
             if done:
-                self.log(f"  A restore was cut short: {done}.")
+                self.log(f"  {restore_points.cut_short_words(done)}")
             self.service.take_restore_point("auto")
         except Exception as exc:
             self.log(f"  (restore point failed: {exc})")

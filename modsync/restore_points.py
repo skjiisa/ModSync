@@ -440,20 +440,43 @@ def capture(instance: Path | str, reason: str = "auto", *, force: bool = False, 
         return _capture(instance, store, reason, force=force, newest=newest, empty=empty, protect=protect)
 
 
-def _capture(instance: Path, store: Path, reason: str, *, force: bool, newest: bool, empty: bool,
-             protect: tuple[str, ...]) -> Point | None:
+_CAPTURE_TRIES = 3
+
+
+def _read_profiles(instance: Path) -> tuple[dict[str, dict[str, Path]], dict[str, dict[str, str]]]:
     try:
         now = current(instance, strict=True)
-        hashes = {profile: {name: _digest(path) for name, path in files.items()} for profile, files in now.items()}
+        return now, {profile: {name: _digest(path) for name, path in files.items()} for profile, files in now.items()}
     except OSError as exc:
         raise CaptureError(f"couldn't read the profiles: {exc}") from exc
-    if not now and not empty:
-        return None
-    saved = _saved(instance)
-    if saved and not force:
-        meta = _read_meta(saved[0].path) or {}
-        if meta.get("fingerprint") == _fingerprint(hashes):
-            return saved[0] if newest else None
+
+
+def _capture(instance: Path, store: Path, reason: str, *, force: bool, newest: bool, empty: bool,
+             protect: tuple[str, ...]) -> Point | None:
+    for _try in range(_CAPTURE_TRIES):
+        now, hashes = _read_profiles(instance)
+        if not now and not empty:
+            return None
+        saved = _saved(instance)
+        if saved and not force:
+            meta = _read_meta(saved[0].path) or {}
+            if meta.get("fingerprint") == _fingerprint(hashes):
+                return saved[0] if newest else None
+        point_id = _stage(instance, store, reason, now, hashes)
+        if point_id:
+            log.info("restore point %s (%s) of %d profile(s) in %s", point_id, reason, len(hashes), instance)
+            _prune(instance, store, protect=(*protect, point_id))
+            return _load_point(store / point_id)
+        log.info("the profiles of %s changed while a restore point was taken; trying again", instance)
+    raise CaptureError("the profiles kept changing while they were copied (Mod Organizer 2 may be open)")
+
+
+def _stage(instance: Path, store: Path, reason: str, now: dict[str, dict[str, Path]],
+           hashes: dict[str, dict[str, str]]) -> str:
+    """Copy the profiles read as ``now`` and ``hashes`` into a new point.
+    Every copy must match what was read, and the profiles must be the same
+    afterwards, or a file written in between would leave a point mixing two
+    versions of a profile: then nothing is kept and "" returned."""
     for leftover in store.glob(".new-*"):  # a capture cut short
         shutil.rmtree(leftover, ignore_errors=True)
     stamp = datetime.now()
@@ -467,9 +490,13 @@ def _capture(instance: Path, store: Path, reason: str, *, force: bool, newest: b
             dest.mkdir()
             for name, path in files.items():
                 shutil.copy2(path, dest / name)
-                # What was copied, which may be newer than what was hashed.
-                hashes[profile][name] = _digest(dest / name)
+                if _digest(dest / name) != hashes[profile][name]:
+                    shutil.rmtree(work, ignore_errors=True)
+                    return ""
                 size += (dest / name).stat().st_size
+        if _read_profiles(instance)[1] != hashes:
+            shutil.rmtree(work, ignore_errors=True)
+            return ""
         meta = {"schema": SCHEMA, "created": stamp.isoformat(timespec="seconds"), "reason": reason,
                 "instance": str(instance), "fingerprint": _fingerprint(hashes), "size": size,
                 "profiles": hashes, "mods": _mod_names(instance)}
@@ -478,9 +505,7 @@ def _capture(instance: Path, store: Path, reason: str, *, force: bool, newest: b
     except OSError as exc:
         shutil.rmtree(work, ignore_errors=True)
         raise CaptureError(f"couldn't keep the profiles: {exc}") from exc
-    log.info("restore point %s (%s) of %d profile(s) in %s", point_id, reason, len(hashes), instance)
-    _prune(instance, store, protect=(*protect, point_id))
-    return _load_point(store / point_id)
+    return point_id
 
 
 def _mod_names(instance: Path) -> list[str]:
@@ -628,25 +653,34 @@ def _apply(instance: Path, point: Point, profile: str) -> list[str]:
     return done
 
 
-def begin(instance: Path | str, point: Point, profile: str, *, before: str) -> None:
+def begin(instance: Path | str, point: Point, profile: str, *, before: str, **extra) -> None:
     """Note the restore about to happen, before anything changes, so
     ``finish`` can see it through. ``before`` is the restore point of how
-    things were. Its phase is "apply" until the profile is whole again."""
+    things were. Its phase is "prepare" until sync is paused and the files
+    may be written, then "apply" until the profile is whole again, then
+    "done" (only resuming sync is left). ``extra`` sets other fields, such
+    as a phase to start in."""
     with _locked(instance) as store:
         _write_journal(store, {"point": point.id, "profile": profile, "before": before, "resume": "",
-                               "phase": "apply"})
+                               "phase": "prepare", **extra})
 
 
 def note(instance: Path | str, **changes) -> None:
     """Change the journal of the restore under way: ``resume`` once a
-    Syncthing folder is to be resumed after it, ``phase`` "done" once the
-    profile's files are as they should be (only resuming is left)."""
+    Syncthing folder is to be resumed after it, ``phase`` as it moves on,
+    ``stuck`` when its profile could be neither restored nor put back."""
     with _locked(instance) as store:
         journal = _read_journal(store)
         if journal is None:
             raise RestoreError("no restore under way")
         journal.update(changes)
         _write_journal(store, journal)
+
+
+def writing(journal: dict | None) -> bool:
+    """The restore ``journal`` describes may have written some of its
+    profile's files and not all: sync must stay paused."""
+    return journal is not None and journal.get("phase") not in ("prepare", "done")
 
 
 def apply(instance: Path | str, point: Point, profile: str) -> list[str]:
@@ -663,13 +697,20 @@ def end(instance: Path | str) -> None:
 def finish(instance: Path | str, journal: dict) -> str:
     """See the files of the restore ``journal`` describes through: again from
     its point, or, when that has gone, back to how they were before. Nothing
-    when they were done already, so changes made since stay. Returns what
-    was done: "finished", "undone", "done already" or "left" (neither could
-    be read). Afterwards only resuming sync is left."""
+    when none were written yet, or all were already, so changes made since
+    stay. Returns what was done: "finished", "undone", "not started", "done
+    already" or "left". Afterwards only resuming sync is left, except when
+    "left": neither point could be put in place, so the profile may be half
+    restored and the journal stays, ``stuck``, for a later try or another
+    restore of the profile to repair it."""
     instance = Path(instance)
     if journal.get("phase") == "done":
         return "done already"
+    if journal.get("phase") == "prepare":
+        note(instance, phase="done")
+        return "not started"
     profile = str(journal.get("profile", ""))
+    errors = []
     for key, done in (("point", "finished"), ("before", "undone")):
         point_id = str(journal.get(key) or "")
         if not point_id or not profile:
@@ -679,19 +720,31 @@ def finish(instance: Path | str, journal: dict) -> str:
             apply(instance, point, profile)
         except (OSError, RestoreError) as exc:
             log.warning("couldn't redo the restore of %s from %s: %s", profile, point_id, exc)
+            errors.append(str(exc))
             continue
         log.info("restore of %s from %s was cut short; %s", profile, journal.get("point"), done)
-        note(instance, phase="done")
+        note(instance, phase="done", stuck=False)
         return done
-    log.warning("restore of %s was cut short and neither %s nor %s can be read; left as it is",
-                profile, journal.get("point"), journal.get("before"))
-    note(instance, phase="done")
+    log.error("restore of %s was cut short and neither %s nor %s could be put in place; sync stays paused",
+              profile, journal.get("point"), journal.get("before"))
+    note(instance, stuck=True, error="; ".join(errors))
     return "left"
 
 
 # --- in words ------------------------------------------------------------------------------
 LIMITS = ("A restore point keeps only profiles' lists and settings. Restoring one can't bring back a mod "
           "that was deleted, an older game version or a save made with other mods.")
+
+
+def cut_short_words(done: str, profile: str = "") -> str:
+    """What ``finish`` did (``done``), in words; "left" for ``profile``."""
+    if done == "left":
+        name = f"profile {profile}" if profile else "the profile"
+        return (f"A restore cut short earlier couldn't be finished or undone, so {name} may be half "
+                f"restored and sync stays paused. Restore {name} from a restore point to repair it.")
+    return {"not started": "A restore cut short before it changed anything has been called off.",
+            "undone": "A restore cut short earlier couldn't be finished, so the profile is back as it was.",
+            }.get(done, "A restore cut short earlier has been finished.")
 
 
 def when(point: Point) -> str:
