@@ -184,6 +184,11 @@ class PreviewTests(Base):
     def test_a_deleted_profile_comes_back_and_an_unchanged_one_says_so(self):
         point = rp.capture(self.inst)
         self.assertTrue(rp.preview(self.inst, point, "Default").unchanged)
+        # The same lists, but a mod they enable has gone: still said.
+        (self.inst / "mods" / "Beta").rmdir()
+        lines = rp.preview_lines(rp.preview(self.inst, point, "Default"))
+        self.assertEqual(lines[0], "Profile Default is the same now. Restoring it changes nothing.")
+        self.assertIn("1 mod it enables isn't in the instance any more: Beta.", lines[1])
         for path in (self.inst / "profiles" / "Default").iterdir():
             path.unlink()
         (self.inst / "profiles" / "Default").rmdir()

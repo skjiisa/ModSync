@@ -24,6 +24,18 @@ class GamesTests(unittest.TestCase):
         # On the Steam Frame FEX-Emu runs Steam's x86 reaper.
         self.assertTrue(games((10, 1, "FEXInterpreter", STEAM)))
 
+    def test_modsyncs_own_shortcut_is_not(self):
+        reaper = "/home/deck/.local/share/Steam/ubuntu12_32/reaper SteamLaunch AppId=3391740029 -- " \
+                 "/home/deck/.local/share/Steam/ubuntu12_32/steam-launch-wrapper -- "
+        self.assertFalse(games((10, 1, "reaper", reaper + "/usr/bin/flatpak run io.github.skjiisa.ModSync")))
+        self.assertFalse(games((10, 1, "reaper", reaper + "/home/deck/.local/bin/modsync")))
+        # A game whose launch the hook opens ModSync for still counts.
+        hooked = ("/home/deck/.local/share/Steam/ubuntu12_32/reaper SteamLaunch AppId=489830 -- "
+                  "/home/deck/.local/share/Steam/compatibilitytools.d/modsync_489830_proton/proton "
+                  "waitforexitandrun /home/deck/Skyrim/SkyrimSELauncher.exe")
+        self.assertTrue(games((10, 1, "reaper", hooked)))
+        self.assertTrue(games((10, 1, "reaper", reaper + "/home/deck/Games/modsync/game.sh")))
+
     def test_a_command_line_that_merely_mentions_it_is_not(self):
         self.assertFalse(games((10, 1, "zsh", f"/usr/bin/zsh -c 'pgrep -f {STEAM}'")))
         self.assertFalse(games((10, 1, "grep", "grep reaper SteamLaunch")))
