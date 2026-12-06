@@ -364,7 +364,8 @@ so restoring that one undoes it.
 With a vault, ModSync pauses it in Syncthing while it writes the profile and
 resumes it afterwards, so no other machine gets half a profile. If Syncthing
 doesn't confirm the pause, nothing is restored. A vault paused for a game
-stays paused until the restore has finished. Once resumed,
+stays paused until the restore has finished, and resuming the vault yourself
+meanwhile waits for it too. Once resumed,
 the restored files reach the other machines like any other change. A vault
 you paused yourself stays paused, and the restored files reach the others
 when you resume it.
@@ -372,12 +373,22 @@ when you resume it.
 Only one restore runs at a time, whether from the app, a command or the
 background service. A restore point that can't read or copy every profile
 file isn't kept, so a restore never takes a missing file for one to remove.
+Nor is one whose files changed while ModSync copied them, which would mix two
+versions of a profile; ModSync tries again, and otherwise keeps none.
 ModSync writes down what a restore is about to do before it starts. If the
 restore is cut short (a crash, a battery running out), the next time ModSync
-looks it finishes the restore, or, when the restore point it came from has
-gone, puts the profile back as it was. Once the files are done, only resuming
-the vault is left, so changes made after that stay. ModSync resumes the vault
-once Syncthing runs again.
+looks it pauses the vault again and finishes the restore, or, when the
+restore point it came from has gone, puts the profile back as it was. One cut
+short before the vault was paused hadn't changed anything, and is called off.
+Once the files are done, only resuming the vault is left, so changes made
+after that stay. ModSync resumes the vault once Syncthing runs again.
+
+When a restore can be neither finished nor put back (a full disk, say), the
+profile may be half restored. The vault then stays paused, and can't be
+resumed, until the profile is whole: ModSync tries again each time it looks,
+and restoring that profile from any restore point repairs it. The Restore
+points sheet and `modsync restore` say which profile it is. Restoring another
+profile waits until then.
 
 The versions you didn't keep when settling conflicts (`.modsync-conflicts/`
 in the instance) are listed too. A profile's lists in one can be restored
