@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from modsync import config, gameversion, pairing_lan, platforms, skse, steamos
+from modsync import config, gameversion, pairing_lan, platforms, restore_points, skse, steamos
 from modsync.downgrade import engine, recipe
 from modsync.games import SKYRIM_SE
 from modsync.mo2 import usvfs, vcruntime
@@ -246,6 +246,16 @@ class GameStatus:
 
 
 @dataclass
+class RestoreOutcome:
+    """What a restore did (see ``ModSyncService.restore_profile``)."""
+
+    preview: restore_points.Preview
+    before: str  # the restore point holding how things were just before
+    synced: bool  # the vault syncs: the restored files reach the other machines
+    paused: bool  # ...but it is paused, so only once it resumes
+
+
+@dataclass
 class PinOutcome:
     applied: bool
     queued: bool
@@ -426,6 +436,7 @@ class ModSyncService:
         download (``download``, its nxm:// link). Returns the plan and a note
         for the user ("" when there is none)."""
         plan = build_plan(self.state.instance_path, play=play, download=download)
+        self.take_restore_point("play")
         note = ""
         try:
             # Only when the prefix's own runtime is too old for MO2 (a hand-made
@@ -585,6 +596,7 @@ class ModSyncService:
                                "Use the code from the machine whose Mod Organizer 2 setup you want.")
         self.ensure_running()
         instance_path = _absolute(instance_path)
+        self.take_restore_point("copy", instance_path)
         label = code.label or self.state.instance_label
         archive = None if merge else self._new_copy_archive(instance_path)
         # The vault's game-version record comes from the machine we're copying;
@@ -954,7 +966,16 @@ class ModSyncService:
 
         def apply(st: State) -> None:
             # Under the state's lock: the background service pausing or
-            # resuming folders for a game can't come in between.
+            # resuming folders for a game, or a restore, can't come in between.
+            journal = restore_points.pending(st.instance_path) if st.instance_path else None
+            if not paused and journal is not None and journal.get("phase") != "done":
+                if journal.get("stuck"):
+                    raise RuntimeError(f"Profile {journal.get('profile')} is half restored, so sync stays paused "
+                                       "until it is whole. Restore it from a restore point.")
+                # A restore under way resumes it once the profile is whole.
+                restore_points.note(st.instance_path, resume=st.folder_id)
+                st.sync_paused = False
+                return
             with self.manager.client() as client:
                 folder = client.get_folder(st.folder_id)
                 folder["paused"] = paused
@@ -1149,6 +1170,8 @@ class ModSyncService:
             self._conflict_cache = None
             raise conflicts.GoneError(f"The other version of {gone[0].relative(instance)} is gone. Another "
                                       "machine may have settled it already.")
+        if any(c.kind != "file" for c in group):
+            self.take_restore_point("conflict")
         archive = conflicts.new_archive(instance)
         done: list[tuple[conflicts.Conflict, Path]] = []
         try:
@@ -1523,6 +1546,242 @@ class ModSyncService:
         # not at the next look.
         self._tidy_game_folder(spec, root)
         return archive
+
+    # --- restore points (modsync.restore_points) ---
+    def _restore_instance(self) -> Path:
+        path = self.reload_state().instance_path
+        if not path or not Path(path).is_dir():
+            raise RuntimeError("No Mod Organizer 2 instance is chosen on this machine.")
+        return Path(path)
+
+    def take_restore_point(self, reason: str, instance: Path | str | None = None) -> None:
+        """Keep the profiles as they are now, if they changed since the last
+        restore point. Never fails what it comes before: a restore point that
+        can't be taken is only logged."""
+        path = instance or self.state.instance_path
+        if not path:
+            return
+        try:
+            restore_points.capture(path, reason)
+        except Exception as exc:  # noqa: BLE001 - whatever it is, what comes next goes ahead
+            log.warning("couldn't take a restore point (%s) of %s: %s", reason, path, exc)
+
+    def restore_points(self) -> list[restore_points.Point]:
+        """Restore points and archives for the instance, newest first. Only
+        reads: a restore cut short is seen through by ``finish_interrupted_restore``."""
+        return restore_points.points(self._restore_instance())
+
+    def restore_pending(self) -> bool:
+        """A restore was cut short and hasn't been seen through yet."""
+        path = self.state.instance_path
+        return bool(path and Path(path).is_dir() and restore_points.pending(path) is not None)
+
+    def restore_usage(self) -> restore_points.Usage:
+        return restore_points.usage(self._restore_instance())
+
+    def save_restore_point(self) -> restore_points.Point | None:
+        """A restore point now, whether or not anything changed since the last."""
+        instance = self._restore_instance()
+        return restore_points.capture(instance, "manual", force=True)
+
+    def restore_preview(self, point_id: str, profile: str) -> restore_points.Preview:
+        instance = self._restore_instance()
+        return restore_points.preview(instance, restore_points.find(instance, point_id), profile)
+
+    def restore_blocked(self) -> str:
+        """Why a profile can't be restored now, or ""."""
+        st = self.reload_state()
+        if st.copying:
+            return "Mods are still being copied from another machine. Restore once the copy has finished."
+        instance = st.instance_path or ""
+        try:
+            # MO2 started by Steam or by another ModSync isn't in our Launcher.
+            if self.launcher.running() or usvfs.in_use(instance):
+                return "Close Mod Organizer 2 and the game first."
+        except usvfs.UsvfsError as exc:
+            return str(exc)
+        from modsync import playing
+
+        if playing.game_running():
+            return "Close the game first."
+        return ""
+
+    def restore_profile(self, point_id: str, profile: str) -> RestoreOutcome:
+        """Put ``profile`` back as ``point_id`` has it, all of its files at once.
+        How things were is kept as a restore point first. While the vault syncs
+        here, it is paused until the profile is whole again, so no machine gets
+        half of it; resuming sends the restored files to the others. Only one
+        restore runs at a time, across the app, commands and the background
+        service. Raises, having changed nothing, when it can't go ahead. A
+        profile left half restored by an earlier one is repaired by this."""
+        instance = self._restore_instance()
+        with restore_points.transaction(instance, wait=False) as mine:
+            if not mine:
+                raise RuntimeError("Another restore is under way. Try again once it has finished.")
+            self._finish_interrupted(instance)
+            stuck = restore_points.pending(instance)
+            if stuck is not None:
+                if not stuck.get("stuck"):
+                    raise RuntimeError("A restore cut short earlier hasn't finished yet. Close Mod Organizer 2 "
+                                       "and the game, and make sure Syncthing runs, then try again.")
+                if stuck.get("profile") != profile:
+                    raise RuntimeError(f"Profile {stuck.get('profile')} is half restored, so sync stays paused. "
+                                       "Restore it from a restore point first.")
+            blocked = self.restore_blocked()
+            if blocked:
+                raise RuntimeError(blocked)
+            point = restore_points.find(instance, point_id)
+            # A whole point without the profile restores its absence: only for one there now.
+            absent = profile not in point.files
+            if (not point.restorable and not point.whole) or (absent and not (
+                    point.whole and (restore_points.profiles_dir(instance) / profile).is_dir())):
+                raise RuntimeError(f"{point_id} has no profile {profile}.")
+            preview = restore_points.preview(instance, point, profile)
+            try:
+                before = restore_points.capture(instance, "restore", newest=True, empty=True, protect=(point.id,))
+            except restore_points.CaptureError as exc:
+                raise RuntimeError(f"ModSync couldn't keep the profiles as they are now, so it changed nothing "
+                                   f"({exc}).") from exc
+            if before is None:
+                raise RuntimeError("ModSync couldn't keep the profiles as they are now, so it changed nothing.")
+            if stuck is None:
+                restore_points.begin(instance, point, profile, before=before.id)
+            else:
+                # Half written already: a crash from here on still must not resume sync.
+                restore_points.begin(instance, point, profile, before=before.id, phase="apply", stuck=True,
+                                     resume=str(stuck.get("resume") or ""))
+            try:
+                self._hold_sync(instance)
+            except Exception as exc:  # noqa: BLE001 - whatever it was, nothing more is written
+                log.warning("couldn't pause sync for a restore: %s", exc)
+                if stuck is None:
+                    restore_points.note(instance, phase="done")  # nothing to apply, only to resume
+                    self._end_restore(instance)
+                raise RuntimeError("Syncthing didn't pause syncing, so nothing was restored. Try again in a "
+                                   "moment.") from exc
+            restore_points.note(instance, phase="apply")
+            try:
+                restore_points.apply(instance, point, profile)
+            except Exception as failed:
+                try:
+                    restore_points.apply(instance, before, profile)
+                except Exception as exc:  # noqa: BLE001 - the journal stays, sync paused, to try again
+                    log.error("couldn't put %s back after a failed restore: %s", profile, exc)
+                    restore_points.note(instance, stuck=True, error=f"{failed}; {exc}")
+                    raise RuntimeError(f"ModSync couldn't restore {profile} or put it back as it was ({failed}). "
+                                       "Sync stays paused until it is whole: ModSync tries again, or restore "
+                                       "it from another restore point.") from exc
+                restore_points.note(instance, phase="done", stuck=False)
+                self._end_restore(instance)
+                raise
+            restore_points.note(instance, phase="done", stuck=False)
+            self._end_restore(instance)
+        log.info("restored profile %s from %s (how it was is in %s)", profile, point_id, before.id)
+        st = self.reload_state()
+        return RestoreOutcome(preview=preview, before=before.id, synced=st.syncing, paused=st.sync_paused)
+
+    def restore_stuck(self) -> str:
+        """The profile an earlier restore left half written, which keeps sync
+        paused until it is restored again, or ""."""
+        path = self.state.instance_path
+        journal = restore_points.pending(path) if path and Path(path).is_dir() else None
+        return str(journal.get("profile") or "") if journal and journal.get("stuck") else ""
+
+    def _syncthing_here(self) -> bool:
+        try:
+            return self.manager.running or self.manager.attach()
+        except Exception:  # noqa: BLE001 - none to pause, then
+            return False
+
+    def _hold_sync(self, instance: Path) -> None:
+        """Make sure the vault is paused before a restore writes anything,
+        under the state's lock. One paused already (by the user, or for a game)
+        stays as it is: while the journal says files are being written,
+        nothing resumes it. Otherwise the journal notes it is to be resumed
+        before it is paused, so even an answer lost on the way leaves it
+        noted. Nothing to do when the vault doesn't sync here or Syncthing
+        isn't running (it can't send a half-written profile). Raises when
+        Syncthing can't confirm it is paused."""
+        st = self.reload_state()
+        if not st.syncing or not self._syncthing_here():
+            return
+        folder_id = st.folder_id
+
+        def pause(_st: State) -> None:
+            with self.manager.client() as client:
+                folder = client.get_folder(folder_id)
+                if folder.get("paused"):
+                    return
+                restore_points.note(instance, resume=folder_id)
+                folder["paused"] = True
+                client.put_folder(folder)
+                if not client.get_folder(folder_id).get("paused"):
+                    raise RuntimeError("Syncthing didn't pause it")
+
+        State.change(pause)
+
+    def _end_restore(self, instance: Path) -> bool:
+        """Resume the folder the restore paused, unless it should stay paused
+        now, and close the journal, under the state's lock. False, leaving the
+        journal, when its files may be half written or Syncthing didn't
+        answer."""
+        ended = False
+
+        def go(st: State) -> None:
+            nonlocal ended
+            journal = restore_points.pending(instance)
+            if restore_points.writing(journal):
+                return  # half written: sync stays paused
+            resume = str((journal or {}).get("resume") or "")
+            if resume and st.folder_id == resume and not st.sync_paused and resume not in st.paused_for_play:
+                with self.manager.client() as client:
+                    folder = client.get_folder(resume)
+                    if folder.get("paused"):
+                        folder["paused"] = False
+                        client.put_folder(folder)
+            restore_points.end(instance)
+            ended = True
+
+        try:
+            State.change(go)
+        except Exception as exc:  # noqa: BLE001 - the journal stays, to resume later
+            log.warning("couldn't resume sync after a restore: %s", exc)
+            return False
+        return ended
+
+    def finish_interrupted_restore(self) -> str:
+        """See a restore that was cut short through: finish its files, or put
+        them back as they were, once MO2 and the games are closed and sync is
+        paused, then resume sync. Returns what was done, "" when nothing was
+        (none, it has to wait, or another process is seeing to it)."""
+        path = self.state.instance_path
+        if not path or not Path(path).is_dir() or restore_points.pending(path) is None:
+            return ""
+        with restore_points.transaction(path, wait=False) as mine:
+            return self._finish_interrupted(Path(path)) if mine else ""
+
+    def _finish_interrupted(self, instance: Path) -> str:
+        """Under ``restore_points.transaction``."""
+        journal = restore_points.pending(instance)
+        if journal is None:
+            return ""
+        if restore_points.writing(journal):
+            if self.restore_blocked():
+                return ""  # MO2 may be writing the profile: once it's closed
+            try:
+                self._hold_sync(instance)
+            except Exception as exc:  # noqa: BLE001 - not while it may sync: later
+                log.warning("couldn't pause sync to finish a restore: %s", exc)
+                return ""
+        done = restore_points.finish(instance, journal)
+        if done == "left":
+            return done  # half written: the journal stays and sync paused
+        if (restore_points.pending(instance) or {}).get("resume") and not self._syncthing_here():
+            # Not running here: it starts with the folder paused. Leave the
+            # journal, to resume it once Syncthing runs again.
+            return done
+        self._end_restore(instance)
+        return done
 
     # --- LAN pairing (no code typing) ---
     def host_network_pairing(
@@ -2071,9 +2330,16 @@ class ModSyncService:
         failed: list[str] = []
 
         def resume(st: State) -> None:
+            # A restore under way keeps the vault paused until its profile is
+            # whole; it stays noted here, to resume once that has finished.
+            restoring = bool(st.instance_path and restore_points.pending(st.instance_path) is not None)
+            held: list[str] = []
             with self.manager.client() as client:
                 for fid in st.paused_for_play:
                     if fid == st.folder_id and st.sync_paused:
+                        continue
+                    if fid == st.folder_id and restoring:
+                        held.append(fid)
                         continue
                     try:
                         folder = client.get_folder(fid)
@@ -2085,7 +2351,7 @@ class ModSyncService:
                         folder["paused"] = False
                         client.put_folder(folder)
                         resumed.append(fid)
-            st.paused_for_play = failed
+            st.paused_for_play = failed + held
 
         self.state = State.change(resume)
         self.holds_for_play = False
