@@ -189,9 +189,11 @@ class RestorePage(Page):
         self._loading = True
         worker.run_async(self._load, on_done=self._show, on_failed=self._load_failed)
 
-    def _load(self) -> tuple[list[rp.Point], rp.Usage, bool]:
-        """Off the GUI thread: reading the points, and whether a restore was cut short."""
-        return self.service.restore_points(), self.service.restore_usage(), self.service.restore_pending()
+    def _load(self) -> tuple[list[rp.Point], rp.Usage, bool, str]:
+        """Off the GUI thread: reading the points, whether a restore was cut
+        short, and the profile one left half restored."""
+        return (self.service.restore_points(), self.service.restore_usage(), self.service.restore_pending(),
+                self.service.restore_stuck())
 
     def _load_failed(self, message: str) -> None:
         self._loading = False
@@ -202,8 +204,8 @@ class RestorePage(Page):
         self._loading = False
         if not shiboken6.isValid(self):
             return
-        points, usage, pending = result
-        if pending:
+        points, usage, pending, stuck = result
+        if pending and not stuck:  # a stuck one is tried again by restoring its profile, or the service
             self._recover()
         had_focus = any(row.hasFocus() for row in self.rows)
         self.points = points
@@ -212,10 +214,12 @@ class RestorePage(Page):
         self.usage.setText(f"{usage.points} restore point{'' if usage.points == 1 else 's'}, "
                            f"{rp.size_words(usage.bytes)}")
         if not points:
-            self.status.setText("None yet. ModSync takes the first one the next time the profiles change, or "
-                                "save one now.")
+            status = "None yet. ModSync takes the first one the next time the profiles change, or save one now."
         else:
-            self.status.setText("Newest first. Choose one to see what restoring it would change.")
+            status = "Newest first. Choose one to see what restoring it would change."
+        if stuck:
+            status = f"⚠ {rp.cut_short_words('left', stuck)}\n\n{status}"
+        self.status.setText(status)
         for point in points:
             title, description = row_words(point)
             row = Tile(title, description, None, size="compact", chevron=True)
@@ -260,12 +264,10 @@ class RestorePage(Page):
     def _recovered(self, done: str) -> None:
         self._recovering = False
         self.host.set_busy("restore", False)
-        words = {"finished": "A restore cut short earlier has been finished.",
-                 "undone": "A restore cut short earlier couldn't be finished, so the profile is back as it was.",
-                 "left": "⚠ A restore cut short earlier couldn't be finished or undone. Its profile is as it "
-                         "was left."}
-        if done in words:
-            self.host.notify(words[done], None if done == "left" else "ok")
+        if done == "left":
+            self.host.notify(f"⚠ {rp.cut_short_words(done, self.service.restore_stuck())}")
+        elif done:
+            self.host.notify(rp.cut_short_words(done), "ok")
         if shiboken6.isValid(self) and done:
             self.reload()
 
@@ -363,9 +365,17 @@ class RestorePage(Page):
         return self._sheet_open()
 
     def _preview(self, point_id: str, profile: str):
-        """Off the GUI thread: reading both versions, and whether MO2 or a game runs."""
+        """Off the GUI thread: reading both versions, whether MO2 or a game
+        runs, and the profile an earlier restore left half restored."""
         preview = self.service.restore_preview(point_id, profile)
-        return preview, (self.service.restore_blocked() if not preview.unchanged else "")
+        stuck = self.service.restore_stuck()
+        if stuck and stuck != profile:
+            blocked = f"Profile {stuck} is half restored, so sync stays paused. Restore it first."
+        elif preview.unchanged and not stuck:
+            blocked = ""
+        else:
+            blocked = self.service.restore_blocked()
+        return preview, blocked, stuck == profile
 
     def _failed_preview(self, token: int, message: str) -> None:
         if not self._wanted(token):
@@ -376,13 +386,15 @@ class RestorePage(Page):
     def _ask(self, token: int, result) -> None:
         if not self._wanted(token):
             return
-        preview, blocked = result
+        preview, blocked, repair = result
         point, profile = preview.point, preview.profile
         lines = "\n".join(f"•  {line}" if not line.startswith("    ") else f"      {line.strip()}"
                           for line in rp.preview_lines(preview))
         title = f"Restore {profile}"
         intro = f"Profile {profile} as it was {rp.when(point)} ({point.described.lower()})."
-        if preview.unchanged:
+        if repair:
+            lines = f"•  {rp.cut_short_words('left', profile)}\n{lines}"
+        if preview.unchanged and not repair:
             ScrollingConfirm(self.host, title, f"{intro}\n\n{lines}", [("close", "Close", "", "normal", "close")],
                              lambda _key: None).open()
             return

@@ -4,7 +4,8 @@ pause ModSync's folders in Syncthing meanwhile (see ``serve.Server``).
 Playing means a game runs and no ModSync window is open:
 
 * a game: anything Steam launched (its ``reaper SteamLaunch`` wrapper, native
-  or Proton, a non-Steam shortcut too); a Windows program outside
+  or Proton, a non-Steam shortcut too, except ModSync's own, which opens its
+  window in Gaming Mode); a Windows program outside
   ``C:\\windows`` that Heroic's launch of a game started (Wine's own services
   can keep that launch alive after the game, so it alone doesn't count); Mod
   Organizer 2 under Wine however it started; or Daggerfall Unity on its own.
@@ -41,6 +42,11 @@ WINDOW_LOCK = "window.lock"
 # command line is still the program's.
 _EMULATORS = ("FEX", "FEXInterpreter")
 _STEAM_LAUNCH = re.compile(r"/reaper SteamLaunch(?:\s|$)")
+# ModSync's own shortcut (``steam.shortcuts.modsync_target``): the Flatpak, or
+# the installed ``modsync``. A game the launch hook opens ModSync for runs the
+# hook's compatibility tool instead, which doesn't match.
+_MODSYNC_LAUNCH = re.compile(r"\s--\s.*(?:\bflatpak\s+run\s+(?:--\S+\s+)*%s|/modsync)(?:\s|$)"
+                             % re.escape(config.FLATPAK_APP_ID))
 _DFU = re.compile(r"/DaggerfallUnity\.x86_64(?:\s|$)")
 # Heroic's launch of a game: gogdl (GOG), legendary (Epic) or nile (Amazon).
 _HEROIC_LAUNCH = re.compile(r"^(?:\S*/)?(?:python3?\s+)?(?:\S*/)?(?:gogdl|legendary|nile)\s(?:.*\s)?launch\s")
@@ -113,7 +119,8 @@ def games_in(processes: list[Process]) -> bool:
     heroic = set()
     for p in processes:
         emulated = p.comm in _EMULATORS
-        if (p.comm == "reaper" or emulated) and _STEAM_LAUNCH.search(p.args):
+        if (p.comm == "reaper" or emulated) and _STEAM_LAUNCH.search(p.args) \
+                and not _MODSYNC_LAUNCH.search(p.args):
             return True
         if p.comm == "DaggerfallUnity" or (emulated and _DFU.search(p.args)):
             return True

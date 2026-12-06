@@ -158,7 +158,7 @@ class RestoreSheetTests(UiTestCase):
     def test_a_restore_cut_short_is_finished_with_the_window_busy(self):
         point = rp.capture(self.inst)
         self.write("Default", "+Alpha\n")
-        rp.begin(self.inst, point, "Default", before=point.id)
+        rp.begin(self.inst, point, "Default", before=point.id, phase="apply")
         State(instance_path=str(self.inst)).save()
         window = self.window()
         seen = []
@@ -175,6 +175,44 @@ class RestoreSheetTests(UiTestCase):
         self.assertFalse(window.busy)
         self.assertEqual(self.modlist(), "+Alpha\n+Beta\n")
         self.assertIn("A restore cut short earlier has been finished.", window.messages)
+
+    def test_a_half_restored_profile_is_named_and_restoring_it_repairs_it(self):
+        self.write("Survival", "+Alpha\n")
+        rp.capture(self.inst)
+        self.write("Survival", "+Beta\n")
+        gone = rp.Point("20000101-000000", "point", self.tmp / "gone", None)
+        rp.begin(self.inst, gone, "Default", before="20000101-000001", phase="apply", stuck=True)
+        window, page = self.open_sheet()
+        self.assertIn("profile Default may be half restored and sync stays paused", page.status.text())
+        page.rows[0].click()
+        self.settle()
+        window.top_overlay.choose("profile:Survival")
+        self.settle()
+        self.assertIn("Profile Default is half restored", window.top_overlay.text.text())
+        self.assertEqual(list(window.top_overlay.tiles), ["close"])
+        window.top_overlay.choose("close")
+        page.rows[0].click()
+        self.settle()
+        window.top_overlay.choose("profile:Default")
+        self.settle()
+        confirm = window.top_overlay
+        self.assertIn("Profile Default is the same now", confirm.text.text())  # but offered, to repair it
+        self.assertIn("restore", confirm.tiles)
+        confirm.choose("restore")
+        self.settle(4)
+        self.assertIsNone(rp.pending(self.inst))
+        self.assertNotIn("half restored", page.status.text())
+
+    def test_an_unchanged_profile_still_names_its_missing_mods(self):
+        rp.capture(self.inst)
+        (self.inst / "mods" / "Beta").rmdir()
+        window, page = self.open_sheet()
+        page.rows[0].click()
+        self.settle()
+        text = window.top_overlay.text.text()
+        self.assertIn("Restoring it changes nothing.", text)
+        self.assertIn("1 mod it enables isn't in the instance any more: Beta.", text)
+        self.assertEqual(list(window.top_overlay.tiles), ["close"])
 
     def test_a_preview_arriving_after_the_sheet_closed_is_dropped_and_asked_once(self):
         rp.capture(self.inst)

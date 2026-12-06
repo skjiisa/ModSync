@@ -770,7 +770,8 @@ def profile_absent(preview: Preview) -> bool:
 def preview_lines(preview: Preview) -> list[str]:
     """What restoring would change, a line per change, then what it can't do."""
     if preview.unchanged:
-        return [f"Profile {preview.profile} is the same now. Restoring it changes nothing."]
+        return [f"Profile {preview.profile} is the same now. Restoring it changes nothing.",
+                *_missing_lines(preview)]
     lines = []
     if profile_absent(preview):
         return [f"Profile {preview.profile} wasn't in the instance then. Restoring removes its lists and "
@@ -788,10 +789,13 @@ def preview_lines(preview: Preview) -> list[str]:
             lines += [f"    {detail}" for detail in change.details]
     if not preview.point.whole:
         lines.append("Only these files change. The profile's other files stay as they are.")
-    if preview.missing_mods:
-        n = len(preview.missing_mods)
-        lines.append(f"{n} mod{' it enables isn' if n == 1 else 's it enables aren'}'t in the instance any more: "
-                     f"{conflicts._listing(preview.missing_mods)}. MO2 shows "
-                     f"{'it' if n == 1 else 'them'} as missing until you install "
-                     f"{'it' if n == 1 else 'them'} again.")
-    return lines
+    return lines + _missing_lines(preview)
+
+
+def _missing_lines(preview: Preview) -> list[str]:
+    if not preview.missing_mods:
+        return []
+    n = len(preview.missing_mods)
+    return [f"{n} mod{' it enables isn' if n == 1 else 's it enables aren'}'t in the instance any more: "
+            f"{conflicts._listing(preview.missing_mods)}. MO2 shows {'it' if n == 1 else 'them'} as missing "
+            f"until you install {'it' if n == 1 else 'them'} again."]
